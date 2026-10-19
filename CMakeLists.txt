@@ -132,6 +132,7 @@ include_directories(
         User/Module/FTSservo
         User/Module/TIM_Delay
         User/Module/Usb_Pc
+        User/Module/Buzzer
         User/Task/Algorithm
         User/Task/Robot_Config
         User/Task/Usart_Send

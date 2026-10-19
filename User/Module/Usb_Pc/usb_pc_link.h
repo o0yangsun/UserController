@@ -8,10 +8,15 @@
  *            帧总长 = 4 + N + 2
  *   校验：   sum = Σbuf[0..N+3] ; addr = Σsum（累加和） ; 两者都取低 8 位
  *
- *   0x60  主臂 → PC   6 关节角(弧度×10000, int32 小端) + 使能状态(int8)   数据长 25，帧长 31
- *   0x61  PC → 主臂   6 个目标关节角(弧度×10000) + 生效标志(int8)          数据长 25
+ *   0x60  主臂 → PC   7 关节角(弧度×10000, int32 小端) + 使能状态(int8)   数据长 29，帧长 35
+ *   0x61  PC → 主臂   7 个目标关节角(弧度×10000) + 生效标志(int8)          数据长 29
  *   0x62  PC → 主臂   使能/失能(int8)                                      数据长 1
  *   0x63  PC → 主臂   立即原位保持 HOLD(int8，值忽略)                       数据长 1
+ *   0x64  PC → 主臂   蜂鸣器音型(code, repeat, drive)                      数据长 3
+ *
+ * ★ 为什么需要 0x64（2026-10-18）：采集时的提示全在小电脑屏幕上，而小电脑没有
+ *   蜂鸣器也没有显示屏 —— 操作手戴着主臂手套，不知道"开始录了/这条结束了/该按 PA15 了"。
+ *   主臂板就在手边，用板载蜂鸣器（TIM12_CH2/PB15）提示最省事。
  *
  * ★ 为什么需要 0x63（2026-09-27 实测教训）：
  *   位置伺服是"持有目标"模型 —— **不再写新目标，它仍会继续奔向最后写入的 goal**，
@@ -31,6 +36,7 @@
 #define USB_PC_LINK_H
 
 #include <stdint.h>
+#include "STS_Module.h"   /* STS3215_NUM —— 下面的逐路数组维度用它，别再写字面量 6 */
 
 /* ---- 帧基本字段 ---- */
 #define USB_PC_HEAD                 0xFF
@@ -41,13 +47,21 @@
 #define USB_PC_ID_ARM_TARGET        0x61  /* PC → 主臂：目标关节角 */
 #define USB_PC_ID_ARM_ENABLE        0x62  /* PC → 主臂：使能 / 失能 */
 #define USB_PC_ID_ARM_HOLD          0x63  /* PC → 主臂：立即原位保持（真正的"停"） */
+#define USB_PC_ID_ARM_BEEP          0x64  /* PC → 主臂：蜂鸣器音型（开始/结束/等按键…） */
 
 /* ---- 数据长度 / 帧长 ---- */
-#define USB_PC_UP_DATA_LEN          25
-#define USB_PC_UP_FRAME_LEN         (4 + USB_PC_UP_DATA_LEN + 2)   /* = 31 */
-#define USB_PC_DOWN_TARGET_LEN      25
+/* ★ 2026-10-02：6 路 → 7 路（第 7 路 = 主臂夹爪舵机）。公式 = N×4 + 1。
+ *   N=7 ⇒ 0x60 数据段 29、帧长 35；0x61 数据段 29。
+ *   ⚠️ 本头文件没有包含 STS_Module.h（只有 <stdint.h>），所以这里必须写实数字面量；
+ *      改 STS3215_NUM 时【必须同步改这三行】，否则收发两侧长度校验直接拒帧。
+ *   PC 侧对应：frame.py 的 decode_leader_uplink 是长度驱动（nj=(dlen-1)//4），自动适配；
+ *             encode_leader_target 的长度由关节数决定，自动适配。 */
+#define USB_PC_UP_DATA_LEN          29                              /* = 7×4 + 1 */
+#define USB_PC_UP_FRAME_LEN         (4 + USB_PC_UP_DATA_LEN + 2)   /* = 35 */
+#define USB_PC_DOWN_TARGET_LEN      29                              /* = 7×4 + 1 */
 #define USB_PC_DOWN_ENABLE_LEN      1
 #define USB_PC_DOWN_HOLD_LEN        1
+#define USB_PC_DOWN_BEEP_LEN        3                               /* code, repeat, drive */
 
 /* ---- 角度单位换算 ---- */
 #define USB_PC_DEG2RAD              0.01745329252f   /* π/180 */
@@ -60,14 +74,22 @@
  *   原因：PC 侧感受到的"读数滞后"主要来自本周期的量化（均值 T/2、最坏 T）。
  *   实测 55.8~56.3 fps（不是 62.5）—— 因为上报判定发生在 ~3ms 的 AlgorithmTask 循环里，
  *   16ms 实际落到约 18ms ⇒ 55.6fps。想更贴近 60Hz 可设 14(≈66fps)。
- *   带宽：31B × 62.5 ≈ 1.94 kB/s，USB FS CDC 无压力。 */
+ *   带宽：35B × 62.5 ≈ 2.19 kB/s，USB FS CDC 无压力。 */
 extern volatile uint16_t usb_pc_report_ms;
 
 /* ============ PC 下发的数据（均已换算成【度】，与主臂内部单位一致） ============ */
-extern volatile float    usb_pc_target_deg[6];   /* 0x61 解析结果 */
+extern volatile float    usb_pc_target_deg[STS3215_NUM];   /* 0x61 解析结果 */
 extern volatile uint8_t  usb_pc_target_flag;     /* 0x61 的"立即生效"标志 */
 extern volatile int8_t   usb_pc_enable_req;      /* 0x62 请求：-1=无 / 0=失能 / 1=使能。使用方处理完应置回 -1 */
 extern volatile uint8_t  usb_pc_hold_req;        /* 0x63 请求：1=待执行"立即原位保持"，执行完自动清 0 */
+
+/* 0x64 蜂鸣器请求。收帧在 USB 中断里发生，只置标志；真正的 buzzer_play()
+ * 放在 AlgorithmTask 主循环（见 algorithm_task.c），避免在中断里初始化外设/计时。
+ * 写入顺序：先 code/repeat/drive，最后置 req=1；消费方先清 req 再读三个字节。 */
+extern volatile uint8_t  usb_pc_beep_req;        /* 1 = 有一条待执行的蜂鸣请求 */
+extern volatile uint8_t  usb_pc_beep_code;       /* 音型：见 buzzer.h 的 BUZZER_CODE_* */
+extern volatile uint8_t  usb_pc_beep_repeat;     /* 额外重复次数；0xFF = 循环（固件封顶 30 s） */
+extern volatile uint8_t  usb_pc_beep_drive;      /* 0=默认 / 1=4kHz PWM / 2=恒定高（极性判定用） */
 
 /* ============ 调试计数（供 OctoLink / GDB 观察） ============ */
 extern volatile uint32_t usb_pc_tx_cnt;          /* 成功发出的 0x60 帧数 */
@@ -150,8 +172,8 @@ extern volatile float    usb_pc_write_eps_deg;
  * ⚠️ 这些值是【相对上电/复位基准】的角度 —— 每次上电（或 reset）时机械臂必须停在
  *    【与测量时相同的参考姿态】，否则整组限位会偏移。这是使用前提，不是 bug。
  * 两者都是 volatile，调试器可在线改，不必重烧。 */
-extern volatile float    usb_pc_soft_min_deg[6];
-extern volatile float    usb_pc_soft_max_deg[6];
+extern volatile float    usb_pc_soft_min_deg[STS3215_NUM];
+extern volatile float    usb_pc_soft_max_deg[STS3215_NUM];
 
 /* 堵转判定：连续多少次"命令了却几乎没位移"就停止驱动该路。默认 20（约 0.6s）。
  * 0 = 关闭该保护。触发时该路会被跳过，并累加 usb_pc_write_stall_cnt。
@@ -221,7 +243,7 @@ extern volatile uint32_t usb_pc_write_stall_skip_cnt; /* 因堵转而跳过该�
 extern volatile uint32_t usb_pc_stall_unload_cnt;     /* 实际执行"卸载"(写 goal=当前角)的次数 */
 extern volatile uint32_t usb_pc_stall_retry_cnt;      /* 自动重试放行的次数 */
 extern volatile uint32_t usb_pc_hold_cnt;          /* 执行过多少次"立即原位保持" */
-extern volatile float    usb_pc_last_write_deg[6]; /* 最近一次实际写入的目标角(度) */
+extern volatile float    usb_pc_last_write_deg[STS3215_NUM]; /* 最近一次实际写入的目标角(度) */
 extern volatile uint8_t  usb_pc_last_write_idx;    /* 最近写入的通道号+1（0=从未写过） */
 
 /**

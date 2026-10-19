@@ -20,10 +20,15 @@
 #include "main.h"             /* HAL_GetTick()、memcpy 所需的 HAL 头 */
 #include <string.h>
 
-/* 本协议的数据段固定按 6 关节设计，臂数变了这里必须同步改（含 PC 侧解析） */
-#if (STS3215_NUM != 6)
-#error "usb_pc_link 的 0x60/0x61 协议按 6 关节定义，STS3215_NUM 不为 6 时需同步修改"
-#endif
+/* ★ 2026-10-02：原 `#if (STS3215_NUM != 6) #error` 硬闸【已移除】。
+ *   0x60/0x61 的数据段现在完全按 STS3215_NUM 驱动，加第 7 路（夹爪）只要这些地方跟着宏走：
+ *     · 长度宏            usb_pc_link.h: USB_PC_UP_DATA_LEN / USB_PC_DOWN_TARGET_LEN（字面量，须同步）
+ *     · 逐路数组          usb_pc_target_deg / usb_pc_soft_*_deg / usb_pc_last_write_deg / s_stall_*
+ *     · 上报与解析循环    usb_pc_send_report() / 0x61 解析（for i < STS3215_NUM）
+ *     · 生效标志字节偏移  4 + STS3215_NUM*4
+ *     · 单帧允许驱动路数  usb_pc_write_max_joints（不跟着加，7 路都要动时整帧会被拒）
+ *   PC 侧 decode_leader_uplink 是长度驱动的（nj = (dlen-1)//4），会自动解出 7 路。
+ *   ★ 夹爪与其余 6 路走【完全相同】的链路 —— 没有"排除第 7 路"这回事。 */
 
 /* ---------------- CDC 接收侧全局量 ----------------
  * 它们定义在 usbd_cdc_if.c 里，但 usbd_cdc_if.h 没有 extern 出来，
@@ -38,14 +43,19 @@ extern volatile uint8_t USB_Data_Ready_Flag;
  *   原因：PC 侧感受到的"读数滞后"主要来自本周期的量化误差
  *         （均值 T/2、最坏 T）—— 30ms 时均值 15ms、最坏 30ms。
  *         改成 16ms 后滞后降到均值 8ms、最坏 16ms。
- *   带宽核算：31B × 62.5 ≈ 1.94 kB/s，USB FS CDC 绰绰有余。
+ *   带宽核算：35B × 62.5 ≈ 2.19 kB/s，USB FS CDC 绰绰有余。
  *   下限约束：上报在 AlgorithmTask 主循环里（约 3ms/轮），16ms 远在其上，无压力。 */
 volatile uint16_t usb_pc_report_ms = 16;
 
-volatile float    usb_pc_target_deg[6] = {0};
+volatile float    usb_pc_target_deg[STS3215_NUM] = {0};
 volatile uint8_t  usb_pc_target_flag   = 0;
 volatile int8_t   usb_pc_enable_req    = -1;
 volatile uint8_t  usb_pc_hold_req      = 0;
+/* 0x64 蜂鸣请求：只置标志，由 AlgorithmTask 消费（中断里不做外设初始化） */
+volatile uint8_t  usb_pc_beep_req      = 0;
+volatile uint8_t  usb_pc_beep_code     = 0;
+volatile uint8_t  usb_pc_beep_repeat   = 0;
+volatile uint8_t  usb_pc_beep_drive    = 0;
 
 volatile uint32_t usb_pc_tx_cnt      = 0;
 volatile uint32_t usb_pc_tx_busy_cnt = 0;
@@ -57,7 +67,7 @@ volatile uint32_t usb_pc_tick        = 0;
 /* ---------------- 0x61 写位置：安全闸 ---------------- */
 /* max_joints 默认 1 的教训见 .h 说明：真实系统里"多路同时有小偏差"是常态，
  * 限制路数会导致整帧被拒、命令完全没反应（实机实测 reject_cnt 疯涨 write_cnt 恒 0）。 */
-volatile uint8_t  usb_pc_write_max_joints = 6;      /* 默认全部允许，安全靠限幅+超时+软限位 */
+volatile uint8_t  usb_pc_write_max_joints = 7;      /* = STS3215_NUM。默认全部允许，安全靠限幅+超时+软限位 */
 volatile float    usb_pc_write_limit_deg  = 10.0f;  /* 单次限幅 10° */
 /* 速度/加速度：单位 ≈ 0.088 °/s per unit（2026-09-27 实测标定，见 .h 说明）。
  * 默认 170 ≈ 12°/s：50° 行程约 4s 走完。0 = 舵机内部默认（最快）。 */
@@ -89,21 +99,44 @@ volatile float    usb_pc_write_eps_deg    = 1.5f;
  * 两者都是 volatile，调试器可在线改，不必重烧。 */
 #define USB_PC_SOFT_MARGIN_DEG      3.0f
 
-volatile float    usb_pc_soft_min_deg[6] = {
+volatile float    usb_pc_soft_min_deg[STS3215_NUM] = {
     -90.0f  + USB_PC_SOFT_MARGIN_DEG,   /* J1 实测 -90  → -87   */
     -170.0f + USB_PC_SOFT_MARGIN_DEG,   /* J2 实测 -170 → -167  */
       0.0f  + USB_PC_SOFT_MARGIN_DEG,   /* J3 实测 0    → +3    */
     -180.0f + USB_PC_SOFT_MARGIN_DEG,   /* J4 实测 -180 → -177  */
     -25.0f  + USB_PC_SOFT_MARGIN_DEG,   /* J5 实测 -25  → -22   */
     -180.0f + USB_PC_SOFT_MARGIN_DEG,   /* J6 实测 -180 → -177  */
+    /* ★ 第 7 路 = 夹爪：2026-10-16 **对称化为 ±90**（原为实测的 +89.38 / −94.57）。
+     *
+     *   为什么改：J7 现在是**可以 360° 连续旋转的纯编码器、没有任何硬件限位**
+     *   ⇒ 这两个端点**完全是用户"定义"出来的位置，不是机械硬端点**
+     *     （所以"多留 5° 余量"没有意义，收成对称的 ±90 更干净）。
+     *
+     *   与 PC 侧映射的配合（★ 这是设计意图，改一边必须想另一边）：
+     *       PC 侧 `frame.py`：中性位 ±15° = 死区（夹爪不出力）；
+     *                        +15° → +90° 张开力矩线性变大；
+     *                        −15° → −90° 闭合力矩线性变大。
+     *       ⇒ **满力恰好落在本软限位上**（15 + 75 = 90）—— 与旧设计同一条规则
+     *         （旧：5 + 35 = 40 = 当时的软限位 ±40）。
+     *       ⇒ 推到 90° 以外：本文件 `report_soft_deg()` 把上报值钳到 ±90，
+     *         PC 侧仍得到 100% ⇒ 恒定夹持力。
+     *
+     *   历史（别再回到这些值）：旧舵机时代是 ±40（按 -53.88 ~ +55.46 定）；
+     *      2026-10-15 换编码器后一度用实测值 +89.38 / −94.57。
+     *
+     *   ⚠️ 读数基准仍是【上电/复位姿态】—— `use_mid_cal[6]=1` 让那一刻读数恒为 0。
+     *      自由旋转下**没有任何办法事后反推**基准 ⇒ **复位时 J7 必须停在同一个
+     *      参考姿态**（用户定义的中性位）。这条是使用前提，不是 bug。 */
+    -90.0f,  /* J7 闭合端（新设计：对称，= −(死区 15 + 满量程 75)） */
 };
-volatile float    usb_pc_soft_max_deg[6] = {
+volatile float    usb_pc_soft_max_deg[STS3215_NUM] = {
      90.0f  - USB_PC_SOFT_MARGIN_DEG,   /* J1 → +87   */
        0.0f - USB_PC_SOFT_MARGIN_DEG,   /* J2 → -3    */
     180.0f  - USB_PC_SOFT_MARGIN_DEG,   /* J3 → +177  */
     180.0f  - USB_PC_SOFT_MARGIN_DEG,   /* J4 → +177  */
      90.0f  - USB_PC_SOFT_MARGIN_DEG,   /* J5 → +87   */
     180.0f  - USB_PC_SOFT_MARGIN_DEG,   /* J6 → +177  */
+     90.0f,  /* J7 张开端（新设计：对称，= 死区 15 + 满量程 75） */
 };
 
 /* 堵转保护：★ 2026-09-27 改为【按真实时间窗】判定，不再按"调用次数"。
@@ -154,7 +187,7 @@ volatile uint32_t usb_pc_write_stall_skip_cnt = 0;   /* 因堵转而跳过该路
 volatile uint32_t usb_pc_stall_unload_cnt     = 0;   /* 实际执行"卸载"(写 goal=当前角)的次数 */
 volatile uint32_t usb_pc_stall_retry_cnt      = 0;   /* 自动重试放行的次数 */
 volatile uint32_t usb_pc_hold_cnt         = 0;
-volatile float    usb_pc_last_write_deg[6] = {0};
+volatile float    usb_pc_last_write_deg[STS3215_NUM] = {0};
 volatile uint8_t  usb_pc_last_write_idx   = 0;
 
 /* ---------------- 内部状态 ---------------- */
@@ -166,12 +199,12 @@ static uint32_t s_last_target_ms = 0;   /* 最后一次收到 0x61 的时刻（�
  *   · 相对上次"确认有位移"的基准变化 > eps  ⇒ 更新基准、刷新时间戳、清"已卡住"
  *   · 距上次确认位移超过 stall_window_ms    ⇒ 判定该路卡住（本帧跳过）
  * 假堵转（慢速运动）会自己解除：它仍在动 → 位置变化 → 基准刷新 ✓ */
-static float    s_stall_ref_deg[6] = {0};   /* 上次"确认有位移"时的角度 */
-static uint32_t s_stall_ref_ms[6]  = {0};   /* 上次"确认有位移"的时刻 */
-static uint8_t  s_stalled[6]       = {0};   /* 1 = 判定卡住中（持续跳过该路） */
-static float    s_stall_tgt_deg[6] = {0};   /* 判定堵转时的 PC 目标角 —— 供"目标变了才重试" */
-static uint32_t s_stall_ms[6]      = {0};   /* 判定堵转的时刻 —— 供"重试间隔限流" */
-static uint8_t  s_stall_ep[6]      = {0};   /* 1 = 正处于一轮"持续命令"中。
+static float    s_stall_ref_deg[STS3215_NUM] = {0};   /* 上次"确认有位移"时的角度 */
+static uint32_t s_stall_ref_ms[STS3215_NUM]  = {0};   /* 上次"确认有位移"的时刻 */
+static uint8_t  s_stalled[STS3215_NUM]       = {0};   /* 1 = 判定卡住中（持续跳过该路） */
+static float    s_stall_tgt_deg[STS3215_NUM] = {0};   /* 判定堵转时的 PC 目标角 —— 供"目标变了才重试" */
+static uint32_t s_stall_ms[STS3215_NUM]      = {0};   /* 判定堵转的时刻 —— 供"重试间隔限流" */
+static uint8_t  s_stall_ep[STS3215_NUM]      = {0};   /* 1 = 正处于一轮"持续命令"中。
                                              * 由候选筛选处维护：某路一旦"不需要动作"就清零，
                                              * 下次再需要动作时以【当时的真实位置】为基准重新开始
                                              * 计时。这是堵转判定"时间窗"的正确锚点 ——
@@ -238,6 +271,35 @@ static uint8_t usb_pc_check_ok(const uint8_t *b, uint8_t dlen)
 }
 
 /* ---------------- 发送：0x60 主臂 → PC ---------------- */
+
+/* 【上报读数】饱和钳位 —— ★ 只对第 7 路（夹爪）启用。
+ *
+ * 为什么需要：`clamp_soft()` 只管【0x61 下行目标】；0x60 **上报**的是
+ *   `sts3215_encoder[i].total_angle` 原始累积角，会超出软限位。
+ *   第 7 路已换成纯编码器（只读传感器），用户要求"超出软限位就只发极值"
+ *   ⇒ 这里把它饱和到 `usb_pc_soft_min/max_deg[6]`。
+ *
+ * ★ 为什么**不**对 J1~J6 也做（这条很重要，别顺手改）：
+ *   那六路的软限位语义是"不许**驱动**越界"，而它们的**上报值必须保持真实** ——
+ *   上位机要能看出"当前角已经超程"（真实踩过的例子：J6 因绕圈累积报成 175.9°，
+ *   而限位是 170°），否则相对限幅（max_relative_target）的基准会被一个被修饰过的
+ *   值带偏，位移判断跟着错。第 7 路是纯传感器、永不被驱动，所以没有这个副作用。
+ *
+ * ⚠️ 若确实想让 J1~J6 也饱和：改 USB_PC_REPORT_CLAMP_IDX 的定义为恒真即可，
+ *    但请先读上面那段理由。 */
+#define USB_PC_REPORT_CLAMP_IDX   (STS3215_NUM - 1)   /* = 第 7 路（夹爪传感器） */
+
+static float report_soft_deg(uint8_t i, float deg)
+{
+    if (i != USB_PC_REPORT_CLAMP_IDX)
+    {
+        return deg;                     /* 其余六路：上报原值，保持真实 */
+    }
+    if (deg > usb_pc_soft_max_deg[i]) { return usb_pc_soft_max_deg[i]; }
+    if (deg < usb_pc_soft_min_deg[i]) { return usb_pc_soft_min_deg[i]; }
+    return deg;
+}
+
 static void usb_pc_send_report(void)
 {
     s_txbuf[0] = USB_PC_HEAD;
@@ -245,16 +307,19 @@ static void usb_pc_send_report(void)
     s_txbuf[2] = USB_PC_ID_ARM_UP;
     s_txbuf[3] = USB_PC_UP_DATA_LEN;
 
-    for (uint8_t i = 0; i < 6; i++)
+    for (uint8_t i = 0; i < STS3215_NUM; i++)
     {
         /* ★ 度 → 弧度×10000（int32 小端，直接 memcpy；PC 侧用 struct '<6i'）
-         * 乘 10000 是为了把浮点定点化成整数，避免 PC 侧再猜浮点格式。 */
-        const int32_t v = (int32_t)(sts3215_encoder[i].total_angle * USB_PC_DEG2RAD * USB_PC_SCALE);
+         * 乘 10000 是为了把浮点定点化成整数，避免 PC 侧再猜浮点格式。
+         * ★ 2026-10-15：先过 `report_soft_deg()` —— 第 7 路（夹爪传感器）
+         *   超出软限位时只上报极值，其余六路原样上报（理由见该函数上方注释）。 */
+        const float   deg = report_soft_deg(i, sts3215_encoder[i].total_angle);
+        const int32_t v   = (int32_t)(deg * USB_PC_DEG2RAD * USB_PC_SCALE);
         memcpy(&s_txbuf[4 + i * 4], &v, sizeof(int32_t));
     }
 
     /* 使能状态：直接取按键那套的扭矩状态（1=锁死/使能，0=自由/失能） */
-    s_txbuf[4 + 24] = sts3215_locked ? 1u : 0u;
+    s_txbuf[4 + STS3215_NUM * 4] = sts3215_locked ? 1u : 0u;
 
     usb_pc_put_check(s_txbuf, USB_PC_UP_DATA_LEN);
 
@@ -298,7 +363,7 @@ static void usb_pc_handle_rx(void)
         {
             break;
         }
-        for (uint8_t i = 0; i < 6; i++)
+        for (uint8_t i = 0; i < STS3215_NUM; i++)
         {
             int32_t v = 0;
             memcpy(&v, &rx[4 + i * 4], sizeof(int32_t));
@@ -309,7 +374,7 @@ static void usb_pc_handle_rx(void)
              *   也不会在这里直接作用到舵机上。 */
             usb_pc_target_deg[i] = (float)v / USB_PC_SCALE * USB_PC_RAD2DEG;
         }
-        usb_pc_target_flag = rx[4 + 24];
+        usb_pc_target_flag = rx[4 + STS3215_NUM * 4];
         s_last_target_ms   = HAL_GetTick();   /* 记录时刻，供 usb_pc_arm_write_apply 做超时判定 */
         break;
 
@@ -329,6 +394,20 @@ static void usb_pc_handle_rx(void)
         /* 这里只置请求标志，真正的舵机写入放到 usb_pc_service() 里按固定顺序执行：
          * 6 路 goal 写入约 12 次总线事务，集中在一处更好预期，也和 0x62 的处理方式一致。 */
         usb_pc_hold_req = 1u;
+        break;
+
+    case USB_PC_ID_ARM_BEEP:   /* 0x64：蜂鸣器音型（code, repeat, drive） */
+        if (dlen != USB_PC_DOWN_BEEP_LEN)
+        {
+            /* ⚠️ 和 0x61 一样：长度不符就是裸 break —— 帧收到了、校验过了、
+             *    什么都不做，且不计数。写 PC 侧发送端时长度必须对。 */
+            break;
+        }
+        /* 先写三个参数、最后置 req：消费方先清 req 再读参数，这样不会读到半新半旧 */
+        usb_pc_beep_code   = rx[4];
+        usb_pc_beep_repeat = rx[5];
+        usb_pc_beep_drive  = rx[6];
+        usb_pc_beep_req    = 1u;
         break;
 
     default:

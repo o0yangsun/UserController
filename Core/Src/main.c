@@ -26,6 +26,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "robot.h"
+#include "buzzer.h"        /* 板载蜂鸣器（TIM12_CH2 / PB15） */
 #include "usb_device.h"   /* MX_USB_DEVICE_Init() —— USB CDC 虚拟串口 */
 /* USER CODE END Includes */
 
@@ -140,6 +141,12 @@ int main(void)
    * 实际扫描在 AlgorithmTask 里做（见 algorithm_task.c），这里只做引脚配置。
    * 电平极性由 STS_Module.h 的 STS3215_KEY_ACTIVE_LOW 决定，两种极性都已在代码里备好。 */
   sts3215_key_init();
+
+  /* ★ 板载蜂鸣器（buzzer 4kHz → TIM12_CH2 / PB15）。
+   * 用途：采集时在主臂板这一侧给出"开始录 / 本条结束 / 该按 PA15"的提示音
+   *       —— 小电脑没有蜂鸣器也没有显示屏，操作手戴着主臂手套根本看不到日志。
+   * 只做 GPIO/TIM 配置，不发声；实际播放由 0x64 帧触发（见 buzzer.c）。 */
+  buzzer_init();
 
   robot_init();
   /* USER CODE END 2 */

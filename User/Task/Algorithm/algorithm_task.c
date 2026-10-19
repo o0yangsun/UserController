@@ -7,7 +7,7 @@
  *
  * @copyright Copyright (c) 2026
  *
- * @note v0.3 六舵机适配：STS3215_NUM=6，逐路校准/采样，六路全部有效才组帧入队
+ * @note v0.4 七舵机适配：STS3215_NUM=7（第 7 路=夹爪），逐路校准/采样，七路全部有效才组帧入队
  *       (保持"失联不发疯臂"防护)。每路是否用中位校准由 sts3215_use_mid_cal[] 配置。
  *       v0.2 三舵机适配：单实例 → sts3215_encoder[STS3215_NUM] 数组。
  */
@@ -19,6 +19,7 @@
 #include "drv_dwt.h"
 #include "robot.h"
 #include "usb_pc_link.h"   /* PC ↔ 主臂 USB CDC 链路 */
+#include "buzzer.h"        /* 板载蜂鸣器（TIM12_CH2 / PB15）：采集提示音 */
 
 /* 舵机编码器实例数组：每路保存独立的累计值与滤波状态 */
 STS3215_Encoder_t sts3215_encoder[STS3215_NUM];
@@ -56,7 +57,7 @@ __attribute__((used)) void dbg_jitter_start(void)
  *   0 = 零点校准:把当前位姿设为舵机零点 → 上电 raw≈0(原行为)。
  * 注意:这张表只管"舵机物理零点"，【不影响对外输出的角度基准】——
  *       输出基准已统一为 0°(见下方 base=0)，既与 F411/车端对齐，又保证双向都有余量。 */
-static const uint8_t sts3215_use_mid_cal[STS3215_NUM] = {1, 1, 1, 1, 1, 1}; // 六路物理零点全部居中
+static const uint8_t sts3215_use_mid_cal[STS3215_NUM] = {1, 1, 1, 1, 1, 1, 1}; // 七路物理零点全部居中（第 7 路=夹爪）
 
 /* -------------------------------- 调试监测变量 --------------------------------- */
 static float algorithm_task_dt = 0;
@@ -197,6 +198,18 @@ void AlgorithmTask_Entry(void const *argument)
         /* 先收（更新 usb_pc_target_deg[]/flag），再应用 —— 顺序不能反 */
         usb_pc_service();
         (void)usb_pc_arm_write_apply();
+
+        /* ------------------------------ 0x64：蜂鸣器提示 ------------------------------
+         * 收帧在 USB 中断里只置标志，这里消费（见 usb_pc_link.c 的 case 0x64）。
+         * 为什么不在中断里直接播：buzzer_play() 会碰 HAL 定时器/GPIO 配置，
+         * 在 USB 中断里做外设初始化是自找麻烦（而且 HAL_GetTick 在中断里精度也不对）。
+         * buzzer_task() 是非阻塞状态机，每 3 ms 推进一步，不影响舵机采样节拍。 */
+        if (usb_pc_beep_req)
+        {
+            usb_pc_beep_req = 0;          /* 先清，再读参数（写端是最后置位的） */
+            buzzer_play(usb_pc_beep_code, usb_pc_beep_repeat, usb_pc_beep_drive);
+        }
+        buzzer_task();
 
         /* ------------------------------ KEY 按键(PA15)：锁死 / 自由 ------------------------------
          * 按一次：六路舵机扭矩使能(锁死)。此时操作手被刚性固定 → 角度随之冻结 →
