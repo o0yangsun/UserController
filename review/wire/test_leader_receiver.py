@@ -14,6 +14,7 @@ preamble=r"""
 #include <assert.h>
 #include <stdio.h>
 #include <math.h>
+#include "leader_stream_review.h"
 #define USB_PC_HEAD 0xff
 #define USB_PC_ADDR 5
 #define USB_PC_ID_ARM_TARGET 0x61
@@ -65,9 +66,29 @@ for name,nid,payload,check in [
     ("hold",0x63,[1],"usb_pc_hold_req==1"),
     ("beep",0x64,[2,3,1],"usb_pc_beep_req==1 && usb_pc_beep_code==2 && usb_pc_beep_repeat==3 && usb_pc_beep_drive==1")]:
     body.append(f"const uint8_t {name}[]={arr(frame(nid,payload))}; feed({name},sizeof {name}); assert({check});")
-body.append('puts("Actual leader receiver: target, invalid frames, enable, hold, beep passed"); return 0; }')
+body.append(r"""
+/* Production receiver assumes a complete single frame per RX event. */
+tick=30; feed(target,10); feed(target+10,sizeof target-10);
+assert(s_last_target_ms==10);
+uint8_t joined[sizeof target+sizeof hold+sizeof beep];
+memcpy(joined,target,sizeof target); memcpy(joined+sizeof target,hold,sizeof hold);
+memcpy(joined+sizeof target+sizeof hold,beep,sizeof beep);
+feed(joined,sizeof joined); assert(s_last_target_ms==10);
+for (size_t split=0;split<=sizeof joined;++split) {
+    leader_stream stream={0}; tick=40; s_last_target_ms=0; usb_pc_hold_req=0; usb_pc_beep_req=0;
+    leader_stream_feed(&stream,joined,split,feed);
+    leader_stream_feed(&stream,joined+split,sizeof joined-split,feed);
+    assert(s_last_target_ms==40 && usb_pc_hold_req==1 && usb_pc_beep_req==1 && stream.used==0);
+}
+leader_stream stream={0}; tick=50;
+leader_stream_feed(&stream,target,10,feed); leader_stream_reset(&stream);
+leader_stream_feed(&stream,target+10,sizeof target-10,feed);
+assert(s_last_target_ms==40);
+leader_stream_feed(&stream,target,sizeof target,feed); assert(s_last_target_ms==50);
+""")
+body.append('puts("Actual leader receiver and isolated split/concatenated/reset adapter passed"); return 0; }')
 with tempfile.TemporaryDirectory() as d:
     c=Path(d)/"test.c"; exe=Path(d)/"test"
     c.write_text(preamble+"\n"+extract("static uint8_t usb_pc_check_ok(const uint8_t *b, uint8_t dlen)")+"\n"+extract("static void usb_pc_handle_rx(void)")+"\n"+"\n".join(body))
-    subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror","-pedantic","-fsanitize=undefined","-fno-sanitize-recover=all",str(c),"-o",str(exe),"-lm"],check=True)
+    subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror","-pedantic","-fsanitize=undefined","-fno-sanitize-recover=all","-I",str(here),str(c),"-o",str(exe),"-lm"],check=True)
     subprocess.run([str(exe)],check=True)
