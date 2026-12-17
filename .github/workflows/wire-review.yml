@@ -1,0 +1,12 @@
+name: Leader wire review
+on:
+  push:
+    branches: [review/wire-regression]
+  pull_request:
+    branches: [vla]
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 review/wire/test_leader_receiver.py
