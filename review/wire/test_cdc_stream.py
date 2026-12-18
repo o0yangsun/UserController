@@ -251,6 +251,33 @@ int main(void) {{
     assert(test_target0() < -171.8f && test_target0() > -172.0f);
     puts("leader actual CDC DTR -> queue -> production parser: queued stale target and partial frame discarded; fresh target accepted PASS");
 
+    /* Sweep every possible cut in the old frame. DTR must clear parser state
+     * regardless of whether the prefix ends in SOF, header, length, payload,
+     * or checksum. A suffix after reopen must never complete the old frame. */
+    for (size_t cut = 1u; cut < sizeof target_b; ++cut) {
+        test_init();
+        assert(test_control(0x0001u) == 0); test_drain();
+        test_rx(target, sizeof target, 800u); test_drain();
+        assert(test_last_target_ms() == 800u);
+        test_rx(target_b, (uint32_t)cut, 810u); test_drain();
+
+        assert(test_control(0x0000u) == 0); test_drain();
+        assert(test_last_target_ms() == 800u);
+        assert(test_control(0x0001u) == 0); test_drain();
+        test_rx(target_b + cut, sizeof target_b - cut, 811u); test_drain();
+        assert(test_last_target_ms() == 800u);
+
+        /* Flush any SOF that may occur inside the orphaned suffix, then prove
+         * a fresh complete frame is accepted in the new epoch. */
+        assert(test_control(0x0000u) == 0); test_drain();
+        assert(test_control(0x0001u) == 0); test_drain();
+        test_rx(target_b, sizeof target_b, 812u); test_drain();
+        assert(test_last_target_ms() == 812u);
+        assert(test_target0() < -171.8f && test_target0() > -172.0f);
+    }
+    printf("leader: DTR reset across all %zu partial-frame split boundaries PASS\\n",
+           sizeof target_b - 1u);
+
     puts("leader actual CDC queue + production stream parser: split/coalesced frames, arrival freshness, CRC rejection and reset fencing PASS");
     return 0;
 }}
