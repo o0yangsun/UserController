@@ -30,6 +30,8 @@ preamble=r"""
 #define USB_PC_RAD2DEG 57.29577951308232f
 static uint8_t USB_Received_Data[256], USB_Data_Ready_Flag;
 static uint32_t USB_Received_Len, usb_pc_rx_bad_cnt, usb_pc_rx_cnt, usb_pc_last_id, s_last_target_ms;
+static uint32_t s_rx_frame_tick_ms;
+static uint8_t s_rx_frame_tick_valid;
 static float usb_pc_target_deg[7];
 static uint8_t usb_pc_target_flag, usb_pc_hold_req, usb_pc_beep_req, usb_pc_beep_code, usb_pc_beep_repeat, usb_pc_beep_drive;
 static int8_t usb_pc_enable_req;
