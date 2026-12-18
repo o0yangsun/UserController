@@ -130,14 +130,7 @@ with tempfile.TemporaryDirectory() as d:
     cfile = Path(d) / "test.c"
     exe = Path(d) / "test"
     cfile.write_text(c_source)
-    subprocess.run(
-        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
-         "-fsanitize=undefined", "-fno-sanitize-recover=all",
-         "-I", str(root / "USB_DEVICE/App"), str(cfile), "-o", str(exe), "-lm"],
-        check=True,
-    )
-    # A separate C executable is used below with deterministic frame vectors.
-    frame_path = Path(d) / "vectors.h"
+    # Build the final C harness with deterministic frame vectors below.
     def make_frame(nid, payload):
         prefix = bytes((0xFF, 0x05, nid, len(payload))) + bytes(payload)
         checksum = sum(prefix) & 0xFF
