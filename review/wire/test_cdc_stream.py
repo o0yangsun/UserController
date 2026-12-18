@@ -152,7 +152,7 @@ int main(void) {{
     const uint8_t hold[] = {literals(hold)};
     const uint8_t beep[] = {literals(beep)};
     test_init();
-    test_rx(target, 10u, 100u);
+    test_rx(target, sizeof target, 100u);
     test_drain();
     assert(test_last_target_ms() == 100u);
     assert(test_target0() > 57.29f && test_target0() < 57.30f);
