@@ -147,6 +147,7 @@ uint32_t test_last_target_ms(void) { return s_last_target_ms; }
 float test_target0(void) { return usb_pc_target_deg[0]; }
 uint8_t test_hold(void) { return usb_pc_hold_req; }
 uint8_t test_beep(void) { return usb_pc_beep_req; }
+uint8_t test_target_flag(void) { return usb_pc_target_flag; }
 uint32_t test_epoch(void) { return s_usb_pc_rx_epoch; }
 """
 c_source = preamble + "\n" + callback + "\n" + control + "\n" + check + "\n" + handler + "\n" + stream_reset + "\n" + stream_feed + "\n" + body
@@ -225,6 +226,7 @@ int main(void) {{
     test_rx(target, sizeof target, 700u); test_drain();
     assert(test_last_target_ms() == 700u);
     assert(test_target0() > 57.29f && test_target0() < 57.30f);
+    assert(test_target_flag() == 1u);
 
     /* Leave a partial old frame in the production parser, then queue a whole
      * old target. DTR low must clear both before the task can dispatch them. */
@@ -234,6 +236,10 @@ int main(void) {{
     assert(test_epoch() == 3u);
     assert(test_last_target_ms() == 700u);
     assert(test_target0() > 57.29f && test_target0() < 57.30f);
+    /* DTR is only a transport fence: it does not synthesize 0x63 HOLD or
+     * clear the last target authorization flag. The existing 200 ms stale
+     * gate remains responsible for suppressing later writes. */
+    assert(test_target_flag() == 1u && test_hold() == 0u);
 
     /* Reopen starts another epoch. A suffix from the old frame is not a frame. */
     assert(test_control(0x0001u) == 0); test_drain();
