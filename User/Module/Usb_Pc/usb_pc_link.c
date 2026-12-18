@@ -18,6 +18,8 @@
 #include "algorithm_task.h"   /* sts3215_encoder[] */
 #include "STS_Module.h"       /* sts3215_locked、STS3215_NUM */
 #include "main.h"             /* HAL_GetTick()、memcpy 所需的 HAL 头 */
+#include "FreeRTOS.h"
+#include "task.h"
 #include <string.h>
 
 /* ★ 2026-10-02：原 `#if (STS3215_NUM != 6) #error` 硬闸【已移除】。
@@ -193,7 +195,17 @@ volatile uint8_t  usb_pc_last_write_idx   = 0;
 /* ---------------- 内部状态 ---------------- */
 static uint8_t  s_txbuf[USB_PC_UP_FRAME_LEN];
 static uint32_t s_last_report_ms = 0;
-static uint32_t s_last_target_ms = 0;   /* 最后一次收到 0x61 的时刻（供超时判定） */
+static uint32_t s_last_target_ms = 0;   /* 最后一次收到有效 0x61 的到达时刻（供超时判定） */
+static uint32_t s_rx_frame_tick_ms = 0u;
+static uint8_t s_rx_frame_tick_valid = 0u;
+typedef struct
+{
+    uint8_t bytes[65]; /* 4-byte header + max 59-byte payload + 2 checksums */
+    uint16_t used;
+    uint32_t first_tick_ms;
+} usb_pc_rx_stream_t;
+static usb_pc_rx_stream_t s_usb_pc_rx_stream;
+static uint32_t s_usb_pc_rx_epoch = 0u;
 
 /* 堵转检测状态（每路一份）—— 按时间窗判定：
  *   · 相对上次"确认有位移"的基准变化 > eps  ⇒ 更新基准、刷新时间戳、清"已卡住"
@@ -375,7 +387,7 @@ static void usb_pc_handle_rx(void)
             usb_pc_target_deg[i] = (float)v / USB_PC_SCALE * USB_PC_RAD2DEG;
         }
         usb_pc_target_flag = rx[4 + STS3215_NUM * 4];
-        s_last_target_ms   = HAL_GetTick();   /* 记录时刻，供 usb_pc_arm_write_apply 做超时判定 */
+        s_last_target_ms   = s_rx_frame_tick_valid ? s_rx_frame_tick_ms : HAL_GetTick(); /* 使用帧首字节到达时刻 */
         break;
 
     case USB_PC_ID_ARM_ENABLE:   /* 0x62：使能 / 失能请求 */
@@ -415,15 +427,118 @@ static void usb_pc_handle_rx(void)
     }
 }
 
+/* ---------------- CDC 字节流重组：完整帧才进入原有校验/分发函数 ---------------- */
+static void usb_pc_rx_stream_reset(void)
+{
+    s_usb_pc_rx_stream.used = 0u;
+    s_usb_pc_rx_stream.first_tick_ms = 0u;
+}
+
+static void usb_pc_rx_stream_feed(const usb_cdc_rx_event_t *event)
+{
+    if (event == NULL || event->len == 0u || event->len > USB_CDC_RX_PACKET_SIZE)
+        return;
+
+    for (uint16_t i = 0u; i < event->len; ++i)
+    {
+        const uint8_t byte = event->data[i];
+
+        if (s_usb_pc_rx_stream.used == 0u)
+        {
+            if (byte == USB_PC_HEAD)
+            {
+                s_usb_pc_rx_stream.bytes[0] = byte;
+                s_usb_pc_rx_stream.used = 1u;
+                s_usb_pc_rx_stream.first_tick_ms = event->tick_ms;
+            }
+            continue;
+        }
+
+        if (s_usb_pc_rx_stream.used == 1u)
+        {
+            if (byte == USB_PC_ADDR)
+            {
+                s_usb_pc_rx_stream.bytes[s_usb_pc_rx_stream.used++] = byte;
+            }
+            else if (byte == USB_PC_HEAD)
+            {
+                s_usb_pc_rx_stream.bytes[0] = byte;
+                s_usb_pc_rx_stream.used = 1u;
+                s_usb_pc_rx_stream.first_tick_ms = event->tick_ms;
+            }
+            else
+            {
+                usb_pc_rx_stream_reset();
+            }
+            continue;
+        }
+
+        if (s_usb_pc_rx_stream.used < 4u)
+        {
+            s_usb_pc_rx_stream.bytes[s_usb_pc_rx_stream.used++] = byte;
+            continue;
+        }
+
+        const uint16_t frame_len =
+            (uint16_t)s_usb_pc_rx_stream.bytes[3] + 4u + 2u;
+        if (frame_len > sizeof(s_usb_pc_rx_stream.bytes))
+        {
+            usb_pc_rx_stream_reset();
+            if (byte == USB_PC_HEAD)
+            {
+                s_usb_pc_rx_stream.bytes[0] = byte;
+                s_usb_pc_rx_stream.used = 1u;
+                s_usb_pc_rx_stream.first_tick_ms = event->tick_ms;
+            }
+            continue;
+        }
+
+        s_usb_pc_rx_stream.bytes[s_usb_pc_rx_stream.used++] = byte;
+        if (s_usb_pc_rx_stream.used == frame_len)
+        {
+            memcpy(USB_Received_Data, s_usb_pc_rx_stream.bytes, frame_len);
+            USB_Received_Len = frame_len;
+            USB_Data_Ready_Flag = 1u;
+            s_rx_frame_tick_ms = s_usb_pc_rx_stream.first_tick_ms;
+            s_rx_frame_tick_valid = 1u;
+            usb_pc_handle_rx();
+            s_rx_frame_tick_valid = 0u;
+            usb_pc_rx_stream_reset();
+        }
+    }
+}
+
 /* ---------------- 服务函数 ---------------- */
 void usb_pc_service(void)
 {
     usb_pc_tick++;
 
-    /* ① 收：CDC_Receive_HS 已在 USB 中断里搬运完毕，这里只查标志 */
-    if (USB_Data_Ready_Flag != 0u)
+    /* ISR 只排队；任务消费快照并在 task context 重组跨 CDC packet 的完整帧。 */
+    uint32_t rx_epoch = 0u;
+    const uint8_t rx_fault = USBD_CDC_RxTakeFault(&rx_epoch);
+    if (rx_fault != 0u || rx_epoch != s_usb_pc_rx_epoch)
     {
-        usb_pc_handle_rx();
+        usb_pc_rx_stream_reset();
+        s_usb_pc_rx_epoch = rx_epoch;
+    }
+
+    usb_cdc_rx_event_t rx_event;
+    while (USBD_CDC_RxReceive(&rx_event) != 0u)
+    {
+        /* Fence a reset/overflow racing the pop and frame dispatch. */
+        taskENTER_CRITICAL();
+        uint32_t event_epoch = 0u;
+        const uint8_t event_fault = USBD_CDC_RxTakeFault(&event_epoch);
+        if (event_fault != 0u || event_epoch != s_usb_pc_rx_epoch)
+        {
+            usb_pc_rx_stream_reset();
+            s_usb_pc_rx_epoch = event_epoch;
+        }
+        if (rx_event.epoch == s_usb_pc_rx_epoch)
+        {
+            usb_pc_rx_stream_feed(&rx_event);
+        }
+        taskEXIT_CRITICAL();
     }
 
     /* ①.5 0x63 HOLD 请求：把六路 goal 强制写成当前位置 ⇒ 机械臂真正停住。

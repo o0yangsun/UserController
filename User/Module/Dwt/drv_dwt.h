@@ -2,7 +2,7 @@
 #ifndef _DRV_DWT_H
 #define _DRV_DWT_H
 
-#include "stm32H7xx_hal.h"
+#include "stm32h7xx_hal.h"
 //寄存器基地址
 #define    DWT_CR    *(uint32_t*)0xE0001000
 #define    DEM_CR    *(uint32_t*)0xE000EDFC
