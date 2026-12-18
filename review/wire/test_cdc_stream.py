@@ -21,6 +21,7 @@ def extract(source, signature):
 
 
 callback = extract(cdc, "static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)")
+control = extract(cdc, "static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)")
 check = extract(link, "static uint8_t usb_pc_check_ok(const uint8_t *b, uint8_t dlen)")
 handler = extract(link, "static void usb_pc_handle_rx(void)")
 stream_reset = extract(link, "static void usb_pc_rx_stream_reset(void)")
@@ -36,6 +37,15 @@ preamble = r"""
 #include "usb_cdc_rx_queue.h"
 #define APP_RX_DATA_SIZE 2048u
 #define USBD_OK 0
+#define CDC_SEND_ENCAPSULATED_COMMAND 0x00u
+#define CDC_GET_ENCAPSULATED_RESPONSE 0x01u
+#define CDC_SET_COMM_FEATURE 0x02u
+#define CDC_GET_COMM_FEATURE 0x03u
+#define CDC_CLEAR_COMM_FEATURE 0x04u
+#define CDC_SET_LINE_CODING 0x20u
+#define CDC_GET_LINE_CODING 0x21u
+#define CDC_SET_CONTROL_LINE_STATE 0x22u
+#define CDC_SEND_BREAK 0x23u
 #define USB_PC_HEAD 0xFFu
 #define USB_PC_ADDR 0x05u
 #define USB_PC_ID_ARM_TARGET 0x61u
@@ -62,6 +72,8 @@ static uint8_t USBD_CDC_ReceivePacket(USBD_HandleTypeDef *h) {
 uint32_t HAL_GetTick(void) { return fake_tick; }
 static usb_cdc_rx_queue_t s_usb_cdc_rx_queue;
 static volatile uint8_t s_usb_cdc_rx_queue_ready;
+static uint8_t s_cdc_dtr_state_known;
+static uint8_t s_cdc_dtr_asserted;
 uint8_t USB_Received_Data[APP_RX_DATA_SIZE];
 uint32_t USB_Received_Len;
 uint8_t USB_Data_Ready_Flag;
@@ -92,11 +104,22 @@ void test_init(void) {
     usb_pc_beep_req = 0u; usb_pc_enable_req = -1;
     s_last_target_ms = 0u; s_rx_frame_tick_ms = 0u; s_rx_frame_tick_valid = 0u;
     s_usb_pc_rx_epoch = 1u;
+    s_cdc_dtr_state_known = 0u;
+    s_cdc_dtr_asserted = 0u;
     usb_pc_rx_stream_reset();
 }
 void test_rx(const uint8_t *p, uint32_t n, uint32_t tick) {
     fake_tick = tick;
     (void)CDC_Receive_HS((uint8_t *)p, &n);
+}
+int test_control(uint16_t state) {
+    /* Match the complete STM32 USBD_SetupReqTypedef passed by CDC class. */
+    uint8_t setup[8] = {
+        0x21u, CDC_SET_CONTROL_LINE_STATE,
+        (uint8_t)state, (uint8_t)(state >> 8),
+        0u, 0u, 0u, 0u
+    };
+    return CDC_Control_HS(CDC_SET_CONTROL_LINE_STATE, setup, 0u);
 }
 void test_mark_reset(void) {
     usb_cdc_rx_note_link_reset_isr(&s_usb_cdc_rx_queue);
@@ -124,8 +147,9 @@ uint32_t test_last_target_ms(void) { return s_last_target_ms; }
 float test_target0(void) { return usb_pc_target_deg[0]; }
 uint8_t test_hold(void) { return usb_pc_hold_req; }
 uint8_t test_beep(void) { return usb_pc_beep_req; }
+uint32_t test_epoch(void) { return s_usb_pc_rx_epoch; }
 """
-c_source = preamble + "\n" + callback + "\n" + check + "\n" + handler + "\n" + stream_reset + "\n" + stream_feed + "\n" + body
+c_source = preamble + "\n" + callback + "\n" + control + "\n" + check + "\n" + handler + "\n" + stream_reset + "\n" + stream_feed + "\n" + body
 with tempfile.TemporaryDirectory() as d:
     cfile = Path(d) / "test.c"
     exe = Path(d) / "test"
@@ -142,6 +166,8 @@ with tempfile.TemporaryDirectory() as d:
         return prefix + bytes((checksum, address))
     target_payload = struct.pack("<7i", 10000, -20000, 30000, -40000, 50000, -60000, 70000) + b"\x01"
     target = make_frame(0x61, target_payload)
+    target_b_payload = struct.pack("<7i", -30000, 25000, -15000, 40000, -50000, 60000, -70000) + b"\x01"
+    target_b = make_frame(0x61, target_b_payload)
     hold = make_frame(0x63, b"\x01")
     beep = make_frame(0x64, bytes((2, 3, 1)))
     # Rebuild the C file with literal test vectors and assertions.
@@ -149,6 +175,7 @@ with tempfile.TemporaryDirectory() as d:
     cfile.write_text(c_source + f"""
 int main(void) {{
     const uint8_t target[] = {literals(target)};
+    const uint8_t target_b[] = {literals(target_b)};
     const uint8_t hold[] = {literals(hold)};
     const uint8_t beep[] = {literals(beep)};
     test_init();
@@ -190,13 +217,47 @@ int main(void) {{
     test_rx(target, sizeof target, 620u); test_drain();
     assert(test_last_target_ms() == 620u);
 
+    /* DTR boundary is tested end-to-end through the real control callback,
+     * actual CDC OUT callback, production queue and production stream parser. */
+    test_init();
+    assert(test_control(0x0001u) == 0); test_drain();
+    assert(test_epoch() == 2u);
+    test_rx(target, sizeof target, 700u); test_drain();
+    assert(test_last_target_ms() == 700u);
+    assert(test_target0() > 57.29f && test_target0() < 57.30f);
+
+    /* Leave a partial old frame in the production parser, then queue a whole
+     * old target. DTR low must clear both before the task can dispatch them. */
+    test_rx(target, 10u, 710u); test_drain();
+    test_rx(target_b, sizeof target_b, 711u);
+    assert(test_control(0x0000u) == 0); test_drain();
+    assert(test_epoch() == 3u);
+    assert(test_last_target_ms() == 700u);
+    assert(test_target0() > 57.29f && test_target0() < 57.30f);
+
+    /* Reopen starts another epoch. A suffix from the old frame is not a frame. */
+    assert(test_control(0x0001u) == 0); test_drain();
+    assert(test_epoch() == 4u && test_last_target_ms() == 700u);
+    test_rx(target_b + 10u, sizeof target_b - 10u, 712u); test_drain();
+    assert(test_last_target_ms() == 700u);
+
+    /* Repeated DTR and RTS-only changes do not invalidate the active epoch. */
+    assert(test_control(0x0001u) == 0);
+    assert(test_control(0x0003u) == 0); test_drain();
+    assert(test_epoch() == 4u);
+
+    test_rx(target_b, sizeof target_b, 713u); test_drain();
+    assert(test_last_target_ms() == 713u);
+    assert(test_target0() < -171.8f && test_target0() > -172.0f);
+    puts("leader actual CDC DTR -> queue -> production parser: queued stale target and partial frame discarded; fresh target accepted PASS");
+
     puts("leader actual CDC queue + production stream parser: split/coalesced frames, arrival freshness, CRC rejection and reset fencing PASS");
     return 0;
 }}
 """)
     subprocess.run(
         ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
-         "-fsanitize=undefined", "-fno-sanitize-recover=all",
+         "-fsanitize=undefined", "-fno-sanitize-recover=all", "-Wno-unused-parameter",
          "-I", str(root / "USB_DEVICE/App"), str(cfile), "-o", str(exe), "-lm"],
         check=True,
     )
